@@ -20,6 +20,8 @@ import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.layout.*
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.min
@@ -41,8 +43,10 @@ fun KeyboardButton(
     type: KeyboardButtonType,
     text: String? = null,
     icon: Painter? = null,
+    accessibilityLabel: String? = null,
     onClick: (() -> Unit) = {},
     onLongClick: (() -> Unit) = {},
+    onDoubleClick: (() -> Unit)? = null,
 ) {
     val localDensity = LocalDensity.current
     var minSize by remember { mutableStateOf(MAX_VALUE.dp) }
@@ -82,18 +86,20 @@ fun KeyboardButton(
                 .background(color = color)
                 .fillMaxSize()
                 .clip(RoundedCornerShape(radius.value))
+                .then(if (accessibilityLabel != null && text != null) Modifier.semantics { contentDescription = accessibilityLabel } else Modifier)
                 .combinedClickable(
                     interactionSource = interactionSource,
                     indication = ripple(),
                     onClick = { onClick.invoke() },
                     onLongClick = { onLongClick.invoke() },
+                    onDoubleClick = onDoubleClick,
                 ),
             contentAlignment = Alignment.Center
         ) {
             if (text !== null) {
                 val fontSize = com.danilkinkin.buckwheat.util.min(
                     calcMaxFont(minSizeFloat),
-                    46.sp,
+                    if (text.length > 2) 22.sp else 46.sp,
                 )
 
                 Text(
@@ -108,7 +114,7 @@ fun KeyboardButton(
                     painter = icon,
                     tint = contentColor,
                     modifier = Modifier.size(min(minSize * 0.34f, 154.dp)),
-                    contentDescription = null,
+                    contentDescription = accessibilityLabel,
                 )
             }
         }

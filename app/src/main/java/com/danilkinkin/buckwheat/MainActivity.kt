@@ -10,7 +10,13 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -23,14 +29,30 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
@@ -39,7 +61,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.danilkinkin.buckwheat.calculator.*
-import com.danilkinkin.buckwheat.editor.tagging.Tag
 import com.danilkinkin.buckwheat.keyboard.KeyboardButton
 import com.danilkinkin.buckwheat.keyboard.KeyboardButtonType
 import com.danilkinkin.buckwheat.ui.BuckwheatTheme
@@ -68,12 +89,12 @@ private fun Glyph(res: Int, label: String, onClick: () -> Unit) {
 @Composable
 private fun NotebookApp(book: Notebook) {
     var history by rememberSaveable { mutableStateOf(false) }
-    var noteDialog by rememberSaveable { mutableStateOf(false) }
     var settings by rememberSaveable { mutableStateOf(false) }
     val snack = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val block = book.active
+    var editingNote by rememberSaveable(block.id) { mutableStateOf(false) }
     fun notify(message: String) { scope.launch { snack.showSnackbar(message) } }
     fun copy(text: String) {
         (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Calculation", text))
@@ -83,31 +104,76 @@ private fun NotebookApp(book: Notebook) {
         val intent = Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, text) }
         context.startActivity(Intent.createChooser(intent, "Share calculation"))
     }
-    BackHandler(history) { history = false }
-    Scaffold(containerColor = MaterialTheme.colorScheme.surface, contentWindowInsets = WindowInsets.safeDrawing, snackbarHost = { SnackbarHost(snack) }) { insets ->
-        Column(Modifier.fillMaxSize().padding(insets).padding(horizontal = 12.dp)) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(if (history) "History" else "CalcNote", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.weight(1f))
-                Glyph(if (history) R.drawable.ic_arrow_back else R.drawable.ic_clock, if (history) "Back to calculator" else "Open history") { history = !history }
-                Glyph(R.drawable.ic_settings, "Settings") { settings = true }
-            }
-            val targetHistory = history
-            Box(Modifier.fillMaxWidth().height(30.dp).clip(CircleShape).clickable { history = !history }.pointerInput(targetHistory) {
-                var distance = 0f
-                detectVerticalDragGestures(onDragStart = { distance = 0f }, onDragEnd = { if (distance > 30f) history = true else if (distance < -30f) history = false }) { change, amount -> change.consume(); distance += amount }
-            }, contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Box(Modifier.width(36.dp).height(4.dp).clip(CircleShape).background(MaterialTheme.colorScheme.outlineVariant))
-                    Text(if (history) "Swipe up for calculator" else "Swipe down for history", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    BackHandler(history && !editingNote) { history = false }
+    BackHandler(editingNote) { editingNote = false }
+    val showing = history
+    val threshold = with(LocalDensity.current) { 48.dp.toPx() }
+    // Scrollable children keep their normal scrolling. Only unconsumed drag at
+    // the appropriate edge is used to switch screens.
+    val edgeSwipe = remember(showing, threshold, editingNote) {
+        object : NestedScrollConnection {
+            private val gesture = HistorySwipe(showing, threshold)
+            private var switched = false
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if (editingNote || source != NestedScrollSource.UserInput || switched) return Offset.Zero
+                if (consumed.y != 0f) gesture.reset()
+                if (available.y == 0f) return Offset.Zero
+                if (gesture.add(available.y)) {
+                    switched = true
+                    history = !showing
                 }
+                return Offset.Zero
             }
-            AnimatedContent(targetState = history, modifier = Modifier.weight(1f), label = "Calculator history") { showingHistory ->
-                if (showingHistory) HistoryScreen(book, onOpen = { book.open(it); history = false }, onNew = { book.newBlock(); history = false }, onCopy = ::copy, onShare = ::share)
-                else CalculatorScreen(block, onNote = { noteDialog = true }, onKey = { book.key(it)?.let(::notify) }, onNew = { book.newBlock() }, onEdit = { book.edit(it) }, onRemove = { book.removeLine(it) }, onCopy = ::copy, onShare = ::share)
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                gesture.reset()
+                switched = false
+                return Velocity.Zero
             }
         }
     }
-    if (noteDialog) NoteDialog(block, book.blocks, onDismiss = { noteDialog = false }, onSave = { note, tags -> book.update { it.copy(note = note, tags = tags) }; noteDialog = false })
+    Scaffold(containerColor = MaterialTheme.colorScheme.surface, contentWindowInsets = WindowInsets.safeDrawing, snackbarHost = { SnackbarHost(snack) }) { insets ->
+        Column(Modifier.fillMaxSize().padding(insets)
+            .nestedScroll(edgeSwipe)
+            .pointerInput(showing, threshold, editingNote) {
+                if (editingNote) return@pointerInput
+                // Parent drag recognizer handles the toolbar, keypad and
+                // other non-scrolling areas; child scrolls win normal drag arbitration.
+                val gesture = HistorySwipe(showing, threshold)
+                var ready = false
+                detectVerticalDragGestures(
+                    onDragStart = { gesture.reset(); ready = false },
+                    onDragCancel = { gesture.reset(); ready = false },
+                    onDragEnd = { if (ready) history = !showing; gesture.reset(); ready = false }
+                ) { change, amount ->
+                    change.consume()
+                    ready = gesture.add(amount)
+                }
+            }) {
+            AnimatedContent(targetState = history, modifier = Modifier.weight(1f),
+                transitionSpec = {
+                    val direction = if (targetState) -1 else 1
+                    (slideInVertically { direction * it } + fadeIn()) togetherWith
+                        (slideOutVertically { -direction * it } + fadeOut())
+                }, label = "Calculator history") { showingHistory ->
+                if (showingHistory) Column(Modifier.fillMaxSize()) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Glyph(R.drawable.ic_arrow_back, "Back to calculator") { history = false }
+                        Text("History", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.weight(1f))
+                        Glyph(R.drawable.ic_settings, "Settings") { settings = true }
+                    }
+                    Box(Modifier.fillMaxWidth().height(16.dp).clickable { history = false }, contentAlignment = Alignment.Center) {
+                        Box(Modifier.width(36.dp).height(4.dp).clip(CircleShape).background(MaterialTheme.colorScheme.outlineVariant))
+                    }
+                    Box(Modifier.weight(1f)) {
+                        HistoryScreen(book, onOpen = { book.open(it); history = false }, onNew = { book.newBlock(); history = false }, onCopy = ::copy, onShare = ::share)
+                    }
+                } else CalculatorScreen(block, editingNote = editingNote,
+                    onNoteEdit = { editingNote = it }, onNoteChange = { text -> book.update { it.copy(note = text) } },
+                    onHistory = { editingNote = false; history = true },
+                    onKey = { book.key(it)?.let(::notify) }, onNew = { book.newBlock() }, onEdit = { book.edit(it) }, onRemove = { book.removeLine(it) }, onCopy = ::copy, onShare = ::share)
+            }
+        }
+    }
     if (settings) AlertDialog(onDismissRequest = { settings = false }, title = { Text("Appearance") }, text = {
         Column {
             listOf("System", "Light", "Dark").forEach { mode -> Row(Modifier.fillMaxWidth().clickable { book.settings(mode = mode) }, verticalAlignment = Alignment.CenterVertically) { RadioButton(book.theme == mode, onClick = { book.settings(mode = mode) }); Text(mode) } }
@@ -118,33 +184,33 @@ private fun NotebookApp(book: Notebook) {
 }
 
 @Composable
-private fun CalculatorScreen(block: Block, onNote: () -> Unit, onKey: (String) -> Unit, onNew: () -> Unit, onEdit: (Int) -> Unit, onRemove: (Int) -> Unit, onCopy: (String) -> Unit, onShare: (String) -> Unit) {
+private fun CalculatorScreen(block: Block, editingNote: Boolean, onNoteEdit: (Boolean) -> Unit, onNoteChange: (String) -> Unit, onHistory: () -> Unit, onKey: (String) -> Unit, onNew: () -> Unit, onEdit: (Int) -> Unit, onRemove: (Int) -> Unit, onCopy: (String) -> Unit, onShare: (String) -> Unit) {
     val haptic = LocalHapticFeedback.current
     var lineMenu by remember(block.id) { mutableStateOf(-1) }
     var menu by remember { mutableStateOf(false) }
+    val focusManager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val density = LocalDensity.current
+    val imeVisible = WindowInsets.ime.getBottom(density) > 0
+    var imeWasVisible by remember(block.id, editingNote) { mutableStateOf(false) }
+    fun finishNote() {
+        onNoteEdit(false)
+        focusManager.clearFocus()
+        keyboard?.hide()
+    }
+    LaunchedEffect(editingNote, imeVisible) {
+        if (editingNote && imeVisible) imeWasVisible = true
+        if (editingNote && !imeVisible && imeWasVisible) finishNote()
+    }
     val listState = rememberLazyListState()
     LaunchedEffect(block.id, block.lines.size) { if (block.lines.isNotEmpty()) listState.scrollToItem(block.lines.lastIndex) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val compact = maxHeight < 550.dp
-        val keyHeight = (maxHeight * if (compact) .09f else .105f).coerceIn(36.dp, 84.dp)
+        val keyHeight = (maxHeight * if (compact) .115f else .125f).coerceIn(36.dp, 100.dp)
         Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Surface(color = colorEditor, shape = MaterialTheme.shapes.extraLarge, modifier = Modifier.weight(1f).fillMaxWidth()) {
-                Column(Modifier.padding(if (compact) 8.dp else 16.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Surface(color = MaterialTheme.colorScheme.surface, shape = CircleShape, modifier = Modifier.weight(1f).clip(CircleShape).clickable(onClick = onNote)) {
-                            Row(Modifier.height(44.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Icon(painterResource(R.drawable.ic_label), "Edit note", Modifier.size(20.dp)); Spacer(Modifier.width(8.dp))
-                                Text(block.note.ifBlank { "Add a note" }, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
-                            }
-                        }
-                        Box { TextButton(onClick = { menu = true }) { Text("•••") }; DropdownMenu(menu, { menu = false }) {
-                            DropdownMenuItem(text = { Text("Copy block") }, onClick = { menu = false; onCopy(block.asText()) })
-                            DropdownMenuItem(text = { Text("Share block") }, onClick = { menu = false; onShare(block.asText()) })
-                        } }
-                    }
-                    if (block.tags.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) { block.tags.forEach { Tag("#$it", onClick = onNote) } }
+            Surface(color = MaterialTheme.colorScheme.surface, modifier = Modifier.weight(1f).fillMaxWidth()) {
+                Column(Modifier.fillMaxSize().padding(horizontal = if (compact) 12.dp else 16.dp, vertical = 4.dp)) {
                     LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        if (block.lines.isEmpty()) item { Text("Your calculations stay together here.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp)) }
                         itemsIndexed(block.lines) { index, line ->
                             Box(Modifier.fillMaxWidth()) {
                                 Row(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium).clickable { lineMenu = index }.padding(vertical = 6.dp, horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -159,29 +225,72 @@ private fun CalculatorScreen(block: Block, onNote: () -> Unit, onKey: (String) -
                             }
                         }
                     }
-                    val result = remember(block.draft) { Calculator.preview(block.draft) }
                     if (block.editIndex >= 0) Text("Editing calculation ${block.editIndex + 1}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        Text(block.draft.ifBlank { if (block.result.isEmpty()) " " else "Last result" }, modifier = Modifier.horizontalScroll(rememberScrollState(), reverseScrolling = true), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                        Text(block.draft.ifBlank { if (block.afterEquals && block.result.isNotEmpty()) "Last result" else " " }, modifier = Modifier.horizontalScroll(rememberScrollState(), reverseScrolling = true), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
                     }
-                    val display = result ?: if (block.draft.isNotBlank()) "…" else block.result.ifBlank { "0" }
+                    val display = remember(block.draft, block.result, block.afterEquals) { Calculator.display(block.draft, block.result, block.afterEquals) }
                     val font = when { display.length > 24 -> 21.sp; display.length > 14 -> 30.sp; compact -> 36.sp; else -> 48.sp }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                         SelectionContainer { Text(display, modifier = Modifier.horizontalScroll(rememberScrollState(), reverseScrolling = true), style = MaterialTheme.typography.displayLarge, fontSize = font, color = MaterialTheme.colorScheme.onSurface, maxLines = 1) }
                     }
-                }
-            }
-            val rows = listOf(listOf("AC", "(", ")", "⌫"), listOf("7", "8", "9", "÷"), listOf("4", "5", "6", "×"), listOf("1", "2", "3", "−"), listOf("±", "0", ".", "+"), listOf("%", "ANS", "="))
-            rows.forEach { row ->
-                Row(Modifier.fillMaxWidth().height(keyHeight)) {
-                    row.forEach { k ->
-                        val type = when (k) { "=" -> KeyboardButtonType.PRIMARY; "AC", "⌫" -> KeyboardButtonType.TERTIARY; "+", "−", "×", "÷", "(", ")", "%", "ANS", "±" -> KeyboardButtonType.SECONDARY; else -> KeyboardButtonType.DEFAULT }
-                        // Original Buckwheat button, with 6dp gaps reduced slightly for six rows.
-                        KeyboardButton(modifier = Modifier.weight(if (k == "=") 2f else 1f).padding(3.dp), type = type, text = k, onClick = { haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove); onKey(k) }, onLongClick = { if (k == "⌫") onKey("AC") })
+                    // Buckwheat-style toolbar immediately below the live result.
+                    Row(Modifier.fillMaxWidth().heightIn(min = 52.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Glyph(R.drawable.ic_clock, "Open history") { if (editingNote) finishNote(); onHistory() }
+                        if (!editingNote) Box {
+                            IconButton(onClick = { menu = true }) { Text("•••") }
+                            DropdownMenu(menu, { menu = false }) {
+                                DropdownMenuItem(text = { Text("Copy block") }, onClick = { menu = false; onCopy(block.asText()) })
+                                DropdownMenuItem(text = { Text("Share block") }, onClick = { menu = false; onShare(block.asText()) })
+                            }
+                        }
+                        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                            InlineNote(note = block.note, editing = editingNote,
+                                onStart = { onNoteEdit(true) }, onChange = onNoteChange, onDone = { finishNote() })
+                        }
                     }
                 }
             }
-            FilledTonalButton(onClick = onNew, modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)) { Icon(painterResource(R.drawable.ic_add), null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("New calculation block") }
+            if (!editingNote && !imeVisible) {
+                val rows = listOf(
+                    listOf("AC", "ANS", "%", "÷"),
+                    listOf("7", "8", "9", "×"),
+                    listOf("4", "5", "6", "−"),
+                    listOf("1", "2", "3", "+"),
+                    listOf(".", "0", "⌫", "=")
+                )
+                rows.forEach { row ->
+                    Row(Modifier.fillMaxWidth().height(keyHeight).padding(horizontal = 8.dp)) {
+                        row.forEach { k ->
+                            val type = when (k) {
+                                "=" -> KeyboardButtonType.PRIMARY
+                                "AC" -> KeyboardButtonType.TERTIARY
+                                "+", "−", "×", "÷", "%", "ANS" -> KeyboardButtonType.SECONDARY
+                                else -> KeyboardButtonType.DEFAULT
+                            }
+                            KeyboardButton(
+                                modifier = Modifier.weight(1f).padding(3.dp), type = type,
+                                text = if (k == "ANS" || k == "⌫") null else k,
+                                icon = when (k) {
+                                    "ANS" -> painterResource(R.drawable.ic_answer)
+                                    "⌫" -> painterResource(R.drawable.ic_backspace)
+                                    else -> null
+                                },
+                                accessibilityLabel = when (k) { "AC" -> "All clear. Double tap to start a new calculation block"; "⌫" -> "Backspace"; "ANS" -> "Recall previous answer"; else -> null },
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    onKey(k)
+                                },
+                                onLongClick = { if (k == "⌫") onKey("AC") },
+                                onDoubleClick = if (k == "AC") ({
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onNew()
+                                }) else null
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -193,8 +302,8 @@ private fun HistoryScreen(book: Notebook, onOpen: (String) -> Unit, onNew: () ->
     var menu by remember { mutableStateOf<String?>(null) }
     var delete by remember { mutableStateOf<String?>(null) }
     val list = book.blocks.filter { it.hasContent || it.pinned }.filter { b -> (filter == "All" || filter == "Pinned" && b.pinned || filter == "Notes" && b.note.isNotBlank()) && (b.asText().contains(query, ignoreCase = true)) }.sortedWith(compareByDescending<Block> { it.pinned }.thenByDescending { it.updated })
-    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), placeholder = { Text("Search notes, tags or calculations") }, singleLine = true, shape = CircleShape, leadingIcon = { Icon(painterResource(R.drawable.ic_search), null) })
+    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), placeholder = { Text("Search notes or calculations") }, singleLine = true, shape = CircleShape, leadingIcon = { Icon(painterResource(R.drawable.ic_search), null) })
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf("All", "Notes", "Pinned").forEach { label -> FilterChip(selected = filter == label, onClick = { filter = label }, label = { Text(label) }) } }
         LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             if (list.isEmpty()) item { Text(if (query.isBlank()) "No calculation blocks yet." else "No matching blocks.", modifier = Modifier.padding(16.dp)) }
@@ -212,7 +321,6 @@ private fun HistoryScreen(book: Notebook, onOpen: (String) -> Unit, onNew: () ->
                         }
                         Text(b.result.ifBlank { Calculator.preview(b.draft) ?: "—" }, style = MaterialTheme.typography.headlineLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text("${b.lines.size} calculations · ${DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(b.updated))}${if (b.pinned) " · Pinned" else ""}${if (b.draft.isNotBlank()) " · Draft" else ""}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        if (b.tags.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) { b.tags.forEach { Tag("#$it") { query = it } } }
                     }
                 }
             }
@@ -222,17 +330,41 @@ private fun HistoryScreen(book: Notebook, onOpen: (String) -> Unit, onNew: () ->
     if (delete != null) AlertDialog(onDismissRequest = { delete = null }, title = { Text("Delete this block?") }, text = { Text("Its note and all calculations will be removed.") }, confirmButton = { TextButton(onClick = { delete?.let(book::delete); delete = null }) { Text("Delete") } }, dismissButton = { TextButton(onClick = { delete = null }) { Text("Cancel") } })
 }
 
+// Adapted from Buckwheat editor/tagging/CustomTag.kt and CommentEditor.
+// Same label icon, 250 ms fade/size morph, and inline Done action; no suggestions.
+@OptIn(androidx.compose.animation.ExperimentalAnimationApi::class, androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
-private fun NoteDialog(block: Block, blocks: List<Block>, onDismiss: () -> Unit, onSave: (String, List<String>) -> Unit) {
-    var note by rememberSaveable(block.id) { mutableStateOf(block.note) }
-    var tags by rememberSaveable(block.id) { mutableStateOf(block.tags.joinToString(", ")) }
-    val suggestions = blocks.sortedByDescending { it.updated }.flatMap { it.tags }.distinct().take(8)
-    AlertDialog(onDismissRequest = onDismiss, title = { Text("Note & tags") }, text = {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("This note belongs to the entire calculation block.", style = MaterialTheme.typography.bodySmall)
-            OutlinedTextField(note, { if (it.length <= 300) note = it }, label = { Text("Note (optional)") }, modifier = Modifier.fillMaxWidth(), minLines = 2, maxLines = 4)
-            OutlinedTextField(tags, { if (it.length <= 300) tags = it }, label = { Text("Tags, separated by commas") }, modifier = Modifier.fillMaxWidth(), maxLines = 2)
-            if (suggestions.isNotEmpty()) { Text("Recent tags", style = MaterialTheme.typography.labelMedium); Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) { suggestions.forEach { t -> Tag("#$t") { val current = tags.split(',').map { it.trim() }.filter { it.isNotEmpty() }; if (t !in current) tags = (current + t).joinToString(", ") } } } }
+private fun InlineNote(note: String, editing: Boolean, onStart: () -> Unit, onChange: (String) -> Unit, onDone: () -> Unit) {
+    val keyboard = LocalSoftwareKeyboardController.current
+    val requester = remember { FocusRequester() }
+    Surface(shape = CircleShape, color = colorEditor, modifier = Modifier.clip(CircleShape)
+        .then(if (editing) Modifier else Modifier.clickable(onClick = onStart))) {
+        Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(painterResource(R.drawable.ic_label), contentDescription = if (editing) null else "Add or edit note", modifier = Modifier.width(20.dp).height(44.dp))
+            AnimatedContent(targetState = editing, contentAlignment = Alignment.CenterEnd,
+                transitionSpec = { (fadeIn(tween(250)) togetherWith fadeOut(tween(250))).using(SizeTransform(clip = false)) },
+                label = "Buckwheat inline note") { open ->
+                if (open) {
+                    TextField(value = note, onValueChange = { if (it.length <= 300 || it.length < note.length) onChange(it) },
+                        modifier = Modifier.fillMaxWidth().focusRequester(requester),
+                        placeholder = { Text("Add note", maxLines = 1) },
+                        trailingIcon = {
+                            FilledIconButton(onClick = onDone, modifier = Modifier.padding(end = 4.dp),
+                                colors = IconButtonDefaults.filledIconButtonColors(containerColor = MaterialTheme.colorScheme.primaryContainer, contentColor = MaterialTheme.colorScheme.onPrimaryContainer)) {
+                                Icon(painterResource(R.drawable.ic_apply), contentDescription = "Save note")
+                            }
+                        },
+                        singleLine = true, textStyle = MaterialTheme.typography.bodyLarge, shape = RectangleShape,
+                        colors = TextFieldDefaults.colors(focusedContainerColor = colorEditor, unfocusedContainerColor = colorEditor,
+                            focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent),
+                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { onDone() }))
+                    LaunchedEffect(Unit) { requester.requestFocus(); keyboard?.show() }
+                } else {
+                    Text(note.ifBlank { "Add note" }, modifier = Modifier.padding(start = 8.dp, top = 8.dp, bottom = 8.dp, end = 16.dp),
+                        style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
         }
-    }, confirmButton = { TextButton(onClick = { onSave(note.trim(), tags.split(',').map { it.trim().trimStart('#') }.filter { it.isNotBlank() }.distinctBy { it.lowercase() }.take(12)) }) { Text("Save") } }, dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } })
+    }
 }

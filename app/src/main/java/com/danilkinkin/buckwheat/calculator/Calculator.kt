@@ -6,6 +6,12 @@ import java.math.MathContext
 /** Decimal arithmetic, standard precedence; postfix percent means divide by 100. */
 object Calculator {
     private val mc = MathContext.DECIMAL128
+    fun insertAnswer(draft: String, answer: String): String {
+        if (answer.isBlank()) return draft
+        val operand = if (answer.startsWith('-')) "($answer)" else answer
+        val multiply = draft.lastOrNull()?.let { it.isDigit() || it in ".)%" } == true
+        return draft + (if (multiply) "×" else "") + operand
+    }
     fun evaluate(expression: String): String {
         require(expression.length <= 512) { "Expression too long" }
         val parser = Parser(expression.replace('×', '*').replace('÷', '/').replace('−', '-').filterNot { it.isWhitespace() })
@@ -13,6 +19,11 @@ object Calculator {
         require(parser.end()) { "Unexpected input" }
         return result.stripTrailingZeros().toPlainString().also { require(it.length <= 512) { "Result too long" } }
     }
+    /** AC clears the live display, without modifying the saved tape or ANS. */
+    fun display(draft: String, lastResult: String, afterEquals: Boolean): String =
+        if (draft.isNotBlank()) preview(draft) ?: "…"
+        else if (afterEquals) lastResult.ifBlank { "0" } else "0"
+
     fun preview(expression: String): String? = if (expression.isBlank()) null else runCatching { evaluate(expression) }.getOrNull()
     private class Parser(val s: String) {
         var i = 0
