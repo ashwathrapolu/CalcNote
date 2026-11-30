@@ -12,8 +12,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
@@ -62,6 +61,8 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -76,6 +77,7 @@ import com.danilkinkin.buckwheat.keyboard.KeyboardButtonType
 import com.danilkinkin.buckwheat.ui.BuckwheatTheme
 import com.danilkinkin.buckwheat.ui.colorEditor
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.text.DateFormat
@@ -117,30 +119,52 @@ private fun NotebookApp(book: Notebook) {
         val intent = Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_TEXT, text) }
         context.startActivity(Intent.createChooser(intent, "Share calculation"))
     }
-    BackHandler(history && !editingNote) { history = false }
     BackHandler(editingNote) { editingNote = false }
     Scaffold(containerColor = MaterialTheme.colorScheme.surface, contentWindowInsets = WindowInsets.safeDrawing, snackbarHost = { SnackbarHost(snack) }) { insets ->
         BoxWithConstraints(Modifier.fillMaxSize().padding(insets).clipToBounds()) {
             val heightPx = with(LocalDensity.current) { maxHeight.toPx() }.coerceAtLeast(1f)
             val threshold = with(LocalDensity.current) { 48.dp.toPx() }
-            var drag by remember(history, editingNote, heightPx) { mutableStateOf<Float?>(null) }
-            val anchor = if (history) 1f else 0f
-            val progress by animateFloatAsState(drag ?: anchor, animationSpec = if (drag != null) snap() else tween(260), label = "History sheet position")
+            // Read the per-frame position in graphicsLayer, not in composition.
+            // A drag writes a raw fraction directly; only release/tap starts an animation.
+            val motion = remember { Animatable(if (history) 1f else 0f) }
+            var drag by remember { mutableStateOf<Float?>(null) }
+            var dragging by remember { mutableStateOf(false) }
+            var settleJob by remember { mutableStateOf<Job?>(null) }
             val focus = LocalFocusManager.current
             val keyboard = LocalSoftwareKeyboardController.current
+            fun position(): Float = drag ?: motion.value
+            fun navigate(open: Boolean) {
+                val start = position()
+                settleJob?.cancel()
+                dragging = false
+                drag = start
+                if (open != history) {
+                    focus.clearFocus(); keyboard?.hide(); book.cancelClearSequence()
+                    history = open
+                }
+                settleJob = scope.launch {
+                    motion.snapTo(start)
+                    drag = null
+                    motion.animateTo(if (open) 1f else 0f, tween(220))
+                }
+            }
             fun move(delta: Float): Float {
                 if (editingNote || settings) return 0f
-                val old = drag ?: progress
+                val old = position()
                 val next = HistoryPanel.move(old, delta, heightPx)
-                if (next != old) drag = next
+                if (next != old) {
+                    settleJob?.cancel()
+                    dragging = true
+                    drag = next
+                }
                 return (next - old) * heightPx
             }
             fun settle() {
-                val position = drag ?: return
-                val next = HistoryPanel.settle(position, history, heightPx, threshold)
-                drag = null
-                if (next != history) { focus.clearFocus(); keyboard?.hide(); history = next }
+                if (!dragging) return
+                val current = drag ?: return
+                navigate(HistoryPanel.settle(current, history, heightPx, threshold))
             }
+            BackHandler(history && !editingNote && !settings) { navigate(false) }
             val currentMove by rememberUpdatedState<(Float) -> Float>({ move(it) })
             val currentSettle by rememberUpdatedState<() -> Unit>({ settle() })
             val edgeSwipe = remember(history, editingNote, settings, heightPx) {
@@ -160,37 +184,36 @@ private fun NotebookApp(book: Notebook) {
             }
             Box(Modifier.fillMaxSize().nestedScroll(edgeSwipe).pointerInput(history, editingNote, settings, heightPx) {
                 if (editingNote || settings) return@pointerInput
-                detectVerticalDragGestures(onDragCancel = { drag = null }, onDragEnd = { currentSettle() }) { change, amount ->
+                detectVerticalDragGestures(onDragCancel = { if (dragging) navigate(history) }, onDragEnd = { currentSettle() }) { change, amount ->
                     change.consume(); currentMove(amount)
                 }
             }) {
-                // Calculator follows the finger downward; history slides in from above.
-                // Both remain mounted during the transition and only the visible screen
-                // is mounted once it has settled.
-                if (!history || progress < 1f || drag != null) {
-                    Box(Modifier.fillMaxSize().graphicsLayer { translationY = progress * heightPx }) {
+                // Keep both panels composed so starting a drag never builds a whole screen.
+                // The position is observed exclusively in the layer phase during motion.
+                Box(Modifier.fillMaxSize().graphicsLayer {
+                    translationY = position() * heightPx
+                }.then(if (history) Modifier.clearAndSetSemantics {} else Modifier)) {
                         CalculatorScreen(block, selection = book.selection, editingNote = editingNote,
                             onExpressionChange = { book.changeExpression(it.text, it.selection.start, it.selection.end) },
                             onRecall = book::recall,
                             onNoteEdit = { editingNote = it }, onNoteChange = { text -> book.update { it.copy(note = text) } },
-                            onHistory = { editingNote = false; focus.clearFocus(); history = true },
-                            onKey = { book.key(it)?.let(::notify) }, onNew = { book.newBlock() }, onEdit = { book.edit(it) }, onRemove = { book.removeLine(it) }, onCopy = ::copy, onShare = ::share)
-                    }
+                            onHistory = { editingNote = false; navigate(true) },
+                            onKey = { book.key(it)?.let(::notify) }, onClearTap = book::tapClear, onEdit = { book.edit(it) }, onRemove = { book.removeLine(it) }, onCopy = ::copy, onShare = ::share)
                 }
-                if (history || progress > 0f || drag != null) {
-                    Column(Modifier.fillMaxSize().graphicsLayer { translationY = (progress - 1f) * heightPx }.background(MaterialTheme.colorScheme.surface)) {
+                Column(Modifier.fillMaxSize().graphicsLayer {
+                    translationY = (position() - 1f) * heightPx
+                }.background(MaterialTheme.colorScheme.surface).then(if (!history) Modifier.clearAndSetSemantics {} else Modifier)) {
                         Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Glyph(R.drawable.ic_arrow_back, "Back to calculator") { focus.clearFocus(); keyboard?.hide(); history = false }
+                            Glyph(R.drawable.ic_arrow_back, "Back to calculator") { navigate(false) }
                             Text("History", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.weight(1f))
                             Glyph(R.drawable.ic_settings, "Settings") { settings = true }
                         }
-                        Box(Modifier.fillMaxWidth().height(16.dp).clickable { focus.clearFocus(); keyboard?.hide(); history = false }, contentAlignment = Alignment.Center) {
+                        Box(Modifier.fillMaxWidth().height(16.dp).clickable { navigate(false) }, contentAlignment = Alignment.Center) {
                             Box(Modifier.width(36.dp).height(4.dp).clip(CircleShape).background(MaterialTheme.colorScheme.outlineVariant))
                         }
                         Box(Modifier.weight(1f)) {
-                            HistoryScreen(book, onOpen = { book.open(it); focus.clearFocus(); keyboard?.hide(); history = false }, onNew = { book.newBlock(); focus.clearFocus(); keyboard?.hide(); history = false }, onCopy = ::copy, onShare = ::share)
+                            HistoryScreen(book, onOpen = { book.open(it); navigate(false) }, onNew = { book.newBlock(); navigate(false) }, onCopy = ::copy, onShare = ::share)
                         }
-                    }
                 }
             }
         }
@@ -206,8 +229,9 @@ private fun NotebookApp(book: Notebook) {
 
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class, androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
-private fun CalculatorScreen(block: Block, selection: Pair<Int, Int>, onExpressionChange: (TextFieldValue) -> Unit, onRecall: (String) -> Unit, editingNote: Boolean, onNoteEdit: (Boolean) -> Unit, onNoteChange: (String) -> Unit, onHistory: () -> Unit, onKey: (String) -> Unit, onNew: () -> Unit, onEdit: (Int) -> Unit, onRemove: (Int) -> Unit, onCopy: (String) -> Unit, onShare: (String) -> Unit) {
+private fun CalculatorScreen(block: Block, selection: Pair<Int, Int>, onExpressionChange: (TextFieldValue) -> Unit, onRecall: (String) -> Unit, editingNote: Boolean, onNoteEdit: (Boolean) -> Unit, onNoteChange: (String) -> Unit, onHistory: () -> Unit, onKey: (String) -> Unit, onClearTap: (Long, Long) -> Unit, onEdit: (Int) -> Unit, onRemove: (Int) -> Unit, onCopy: (String) -> Unit, onShare: (String) -> Unit) {
     val haptic = LocalHapticFeedback.current
+    val doubleTapTimeout = LocalViewConfiguration.current.doubleTapTimeoutMillis
     var lineMenu by remember(block.id) { mutableStateOf(-1) }
     var menu by remember { mutableStateOf(false) }
     val focusManager = LocalFocusManager.current
@@ -224,16 +248,19 @@ private fun CalculatorScreen(block: Block, selection: Pair<Int, Int>, onExpressi
         if (editingNote && imeVisible) imeWasVisible = true
         if (editingNote && !imeVisible && imeWasVisible) finishNote()
     }
-    val listState = rememberLazyListState()
-    LaunchedEffect(block.id, block.lines.size) { if (block.lines.isNotEmpty()) listState.scrollToItem(block.lines.lastIndex) }
+    val listState = key(block.id) { rememberLazyListState() }
+    // Index zero is the newest completed calculation, adjacent to the divider.
+    LaunchedEffect(block.id, block.lines.size) { if (block.lines.isNotEmpty()) listState.scrollToItem(0) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val compact = maxHeight < 550.dp
         val keyHeight = (maxHeight * if (compact) .115f else .125f).coerceIn(36.dp, 100.dp)
         Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Surface(color = MaterialTheme.colorScheme.surface, modifier = Modifier.weight(1f).fillMaxWidth()) {
                 Column(Modifier.fillMaxSize().padding(horizontal = if (compact) 12.dp else 16.dp, vertical = 4.dp)) {
-                    LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        itemsIndexed(block.lines) { index, line ->
+                    LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth(), reverseLayout = true,
+                        verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.Bottom)) {
+                        itemsIndexed(block.lines.asReversed(), key = { i, _ -> block.lines.lastIndex - i }) { reversedIndex, line ->
+                            val index = block.lines.lastIndex - reversedIndex
                             Box(Modifier.fillMaxWidth()) {
                                 Row(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium).clickable { lineMenu = index }.padding(vertical = 6.dp, horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                                     Text(formatExpression(line.expression).text, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -248,6 +275,7 @@ private fun CalculatorScreen(block: Block, selection: Pair<Int, Int>, onExpressi
                             }
                         }
                     }
+                    HorizontalDivider(Modifier.fillMaxWidth().padding(vertical = 6.dp), thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
                     if (block.editIndex >= 0) Text("Editing calculation ${block.editIndex + 1}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                     val expression = block.expression
                     val formatted = remember(expression) { formatExpression(expression).text }
@@ -317,13 +345,11 @@ private fun CalculatorScreen(block: Block, selection: Pair<Int, Int>, onExpressi
                                 accessibilityLabel = when (k) { "AC" -> "All clear. Double tap to start a new calculation block"; "⌫" -> "Backspace"; "ANS" -> "Recall previous answer"; else -> null },
                                 onClick = {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onKey(k)
+                                    // No combinedClickable double-click callback: it delays a single click.
+                                    if (k == "AC") onClearTap(android.os.SystemClock.uptimeMillis(), doubleTapTimeout)
+                                    else onKey(k)
                                 },
-                                onLongClick = { if (k == "⌫") onKey("AC") },
-                                onDoubleClick = if (k == "AC") ({
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    onNew()
-                                }) else null
+                                onLongClick = { if (k == "⌫") onKey("AC") }
                             )
                         }
                     }
@@ -339,7 +365,13 @@ private fun HistoryScreen(book: Notebook, onOpen: (String) -> Unit, onNew: () ->
     var filter by rememberSaveable { mutableStateOf("All") }
     var menu by remember { mutableStateOf<String?>(null) }
     var delete by remember { mutableStateOf<String?>(null) }
-    val list = book.blocks.filter { it.hasContent || it.pinned }.filter { b -> (filter == "All" || filter == "Pinned" && b.pinned || filter == "Notes" && b.note.isNotBlank()) && (b.asText().contains(query, ignoreCase = true) || formatExpression(b.asText()).text.contains(query, ignoreCase = true)) }.sortedWith(compareByDescending<Block> { it.pinned }.thenByDescending { it.updated })
+    val blocks = book.blocks
+    val list = remember(blocks, query, filter) {
+        blocks.filter { it.hasContent || it.pinned }.filter { b ->
+            (filter == "All" || filter == "Pinned" && b.pinned || filter == "Notes" && b.note.isNotBlank()) &&
+                (query.isBlank() || b.asText().let { text -> text.contains(query, ignoreCase = true) || formatExpression(text).text.contains(query, ignoreCase = true) })
+        }.sortedWith(compareByDescending<Block> { it.pinned }.thenByDescending { it.updated })
+    }
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(), placeholder = { Text("Search notes or calculations") }, singleLine = true, shape = CircleShape, leadingIcon = { Icon(painterResource(R.drawable.ic_search), null) })
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) { listOf("All", "Notes", "Pinned").forEach { label -> FilterChip(selected = filter == label, onClick = { filter = label }, label = { Text(label) }) } }
@@ -357,8 +389,10 @@ private fun HistoryScreen(book: Notebook, onOpen: (String) -> Unit, onNew: () ->
                                 DropdownMenuItem(text = { Text("Delete block") }, onClick = { menu = null; delete = b.id })
                             } }
                         }
-                        Text(formatExpression(b.result.ifBlank { Calculator.preview(b.draft) ?: "—" }).text, style = MaterialTheme.typography.headlineLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text("${b.lines.size} calculations · ${DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(b.updated))}${if (b.pinned) " · Pinned" else ""}${if (b.draft.isNotBlank()) " · Draft" else ""}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        val result = remember(b.result, b.draft) { formatExpression(b.result.ifBlank { Calculator.preview(b.draft) ?: "—" }).text }
+                        val date = remember(b.updated) { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(b.updated)) }
+                        Text(result, style = MaterialTheme.typography.headlineLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("${b.lines.size} calculations · $date${if (b.pinned) " · Pinned" else ""}${if (b.draft.isNotBlank()) " · Draft" else ""}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }

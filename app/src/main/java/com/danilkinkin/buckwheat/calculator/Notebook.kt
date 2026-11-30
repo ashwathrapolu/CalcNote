@@ -38,6 +38,7 @@ class Notebook(context: Context) {
     var dynamic by mutableStateOf(prefs.getBoolean("dynamic", true))
         private set
     val active get() = blocks.first { it.id == activeId }
+    private val clearTap = ImmediateClearTap<Block>()
     private var lastAnswer = prefs.getString("lastAnswer", null) ?: blocks.sortedByDescending { it.updated }.firstOrNull { it.result.isNotBlank() }?.result.orEmpty()
     var selection by mutableStateOf(0 to 0)
         private set
@@ -47,7 +48,7 @@ class Notebook(context: Context) {
     fun changeExpression(raw: String, start: Int, end: Int) {
         val next = ExpressionInput.fromText(raw, start, end) ?: return
         if (next.text != active.expression) applyInput(next)
-        else selection = next.start to next.end
+        else if (selection != (next.start to next.end)) { cancelClearSequence(); selection = next.start to next.end }
     }
     private fun applyInput(next: ExpressionInput) {
         update { it.copy(draft = next.text, afterEquals = false, completedAnswer = "") }
@@ -62,17 +63,33 @@ class Notebook(context: Context) {
         List(a.length()) { Block.fromJson(a.getJSONObject(it)) }
     }.getOrDefault(emptyList())
     private fun persist() { prefs.edit().putString("blocks", JSONArray(blocks.map { it.json() }).toString()).putString("active", activeId).putString("lastAnswer", lastAnswer).apply() }
-    fun update(transform: (Block) -> Block) { val b = transform(active).copy(updated = System.currentTimeMillis()); blocks = blocks.map { if (it.id == b.id) b else it }; persist() }
-    fun newBlock() { val b = Block(); blocks = blocks.filter { it.hasContent || it.pinned } + b; activeId = b.id; resetSelection(); persist() }
-    fun open(id: String) { if (blocks.any { it.id == id }) { activeId = id; blocks = blocks.filter { it.id == id || it.hasContent || it.pinned }; resetSelection(); persist() } }
-    fun delete(id: String) { blocks = blocks.filterNot { it.id == id }; if (activeId == id) newBlock() else persist() }
+    fun cancelClearSequence() { clearTap.reset() }
+    private fun updateInternal(transform: (Block) -> Block) { val b = transform(active).copy(updated = System.currentTimeMillis()); blocks = blocks.map { if (it.id == b.id) b else it }; persist() }
+    fun update(transform: (Block) -> Block) { cancelClearSequence(); updateInternal(transform) }
+    private fun clearExpression() {
+        if (active.draft.isNotEmpty() || active.editIndex != -1 || active.afterEquals || active.completedAnswer.isNotEmpty()) {
+            updateInternal { it.copy(draft = "", editIndex = -1, afterEquals = false, completedAnswer = "") }
+        }
+        resetSelection()
+    }
+    fun tapClear(now: Long, timeout: Long) {
+        val prior = clearTap.tap(now, timeout, active)
+        if (prior != null && prior.id == activeId) {
+            // Undo just the first tap's clear before creating a block, retaining its draft.
+            blocks = blocks.map { if (it.id == prior.id) it.copy(draft = prior.draft, editIndex = prior.editIndex, afterEquals = prior.afterEquals, completedAnswer = prior.completedAnswer) else it }
+            newBlock()
+        } else clearExpression()
+    }
+    fun newBlock() { cancelClearSequence(); val b = Block(); blocks = blocks.filter { it.hasContent || it.pinned } + b; activeId = b.id; resetSelection(); persist() }
+    fun open(id: String) { cancelClearSequence(); if (blocks.any { it.id == id }) { activeId = id; blocks = blocks.filter { it.id == id || it.hasContent || it.pinned }; resetSelection(); persist() } }
+    fun delete(id: String) { cancelClearSequence(); blocks = blocks.filterNot { it.id == id }; if (activeId == id) newBlock() else persist() }
     fun pin(id: String) { blocks = blocks.map { if (it.id == id) it.copy(pinned = !it.pinned) else it }; persist() }
     fun settings(mode: String = theme, wallpaper: Boolean = dynamic) { theme = mode; dynamic = wallpaper; prefs.edit().putString("theme", mode).putBoolean("dynamic", wallpaper).apply() }
     fun key(key: String): String? {
+        cancelClearSequence()
         val b = active
         if (key == "AC") {
-            update { it.copy(draft = "", editIndex = -1, afterEquals = false, completedAnswer = "") }
-            resetSelection(); return null
+            clearExpression(); return null
         }
         if (key == "=") {
             if (b.afterEquals || b.draft.isBlank()) return null
